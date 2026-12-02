@@ -147,6 +147,9 @@ typedef struct LocalShellDaemon
 第三原则 适度抽象原则
 
 针对末端业务层（或者任何末端模块）都可以进行面向过程编程
+
+但进行面向过程编程之前，需要得到批准，且说明面向过程可以减少哪些抽象成本
+
 正确示例
 
 
@@ -320,24 +323,6 @@ typedef struct LocalShellApplication
 } LocalShellApplication;
 
 B：上一层级的代码过于屎山急需隔离，或者业务层需要处理多种不同来源的同一格式的业务
-typedef struct
-{
-    const uint8_t *(*const getReceivedFrame)(
-        const ETHManager *manager);
-
-    void (*const releaseReceivedFrame)(
-        ETHManager *manager);
-
-    uint8_t *(*const getTransmitFrame)(
-        ETHManager *manager);
-
-    uint8_t (*const transmit)(
-        ETHManager *manager);
-
-    uint8_t (*const isAvailable)(
-        ETHManager *self);
-
-} ETHOperations;
 
 const ETHOperations
     usbdEthernetOperations =
@@ -357,12 +342,29 @@ const ETHOperations
     .transmit =
         USBD_EthernetTransmit
 };
-这个ETH可能会处理非USBD的内容，故用op表
+这个ETH可能会处理非USBD，而是其他以太网物理层的内容，故用op表
+
+
+
+
+C：存在回调函数或者依赖硬件层的硬件操作
+typedef struct OLED {
+
+........
+
+OLED_STATUS (*transmit)(struct OLED *self, uint8_t *data, uint16_t length);
+void (*transmitCallBack)(struct OLED *self, OLED_STATUS result);
+} OLED;
+
+为保证驱动的复用性，硬件层的上一层（一般是组件层）操作需要拥有函数指针，而不是静态调用函数
+
+
+
 
 
 
 在如下的情况下，避免op表
-C：只有极少数操作，可以直接调用静态函数，且用途单一
+D：只有极少数操作，几乎不依赖硬件，用途单一，可以直接调用静态函数
 错误示例：
 typedef struct
 {
