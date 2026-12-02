@@ -398,3 +398,117 @@ OLED_STATUS oled_setString(OLED *self, uint8_t page, const char *str, uint8_t ch
 
 在收到类似eth发来的page后，应当由内容解析器对page进行过滤和限制
 
+
+
+
+细节3:用实际需求决定状态和接口（Keep It Simple）
+
+简单的实现来自明确的设计。应当先确认数据流、硬件边界、调用频率和失败行为，再决定需要哪些成员和接口。
+花一个小时把职责想清楚，最后只留下少量状态和几个函数，也是 Keep It Simple。
+
+以下以片内 Flash 配置管理器为例，先确定本项目的实际条件：
+
+1. 配置区固定使用 8 页，每页 256B，共 2KB；业务配置当前为 10B。
+2. 仅在上电或配置更新时读取，保存也由业务明确请求；每次扫描 8 页的成本可以接受。
+3. 调用方接受保存期间的同步等待，平台负责关中断、降频，并在完成后恢复原现场。
+4. 业务持有自己的配置，主动调用管理器读取或保存，再自行更新业务状态和外设。
+5. 本例只有一个管理器实例，由主循环串行调用，不考虑重入。
+6. 所有合法配置均不是全零，约定读取失败时返回全零配置，默认值由业务层决定。
+
+错误示例：
+
+```c
+/* 假定 Preferences、ConfigStatus 等类型已定义。 */
+typedef struct ConfigManager {
+    uint16_t pageCount; // 固定的硬件分配却作为可变成员维护。
+    uint16_t dataSize; // 固定的业务布局却作为可变成员维护。
+    uint32_t startAddress;
+    const uint8_t *flashStartAddress; // 同一个区域起点又保存一份，读写可能使用不同来源。
+    Preferences *businessConfig; // 长期引用上层运行配置，管理器主动修改业务对象。
+    const Preferences *defaults; // 管理器同时决定业务应该采用什么默认配置。
+    uint32_t latestSequence;
+    uint16_t currentPage;
+    uint8_t latestValid; // 每次操作仍重新扫描全部页，这三项又成为额外同步状态。
+    uint8_t dirty;
+    uint8_t phase; // 已接受同步保存，却又引入延期保存和异步推进状态。
+    void (*notifyBusiness)(Preferences *config); // 保存后反向通知业务更新自身状态。
+} ConfigManager;
+
+/* 管理器同时接管存储、业务配置和更新通知。 */
+void ConfigManager_Init(ConfigManager *self);
+void ConfigManager_Service(ConfigManager *self);
+```
+
+这里的问题是把固定条件、可以按需计算的信息，以及不属于本模块的职责一起放进实例。
+一个简单的保存操作，需要同时解释配置指针、默认值、缓存序号、当前页、脏标志、状态机和通知回调。
+其中一些成员在其他需求下可能有意义，但本例没有对应需求，也没有减少扫描次数，反而增加了同步关系。
+
+正确示例：
+
+配置数据类型应当定义在独立的公共类型头文件中，业务层和配置管理器共同引用。
+不能为了取得 Preferences 类型而让配置组件反向包含完整的番茄钟业务头文件。
+以下省略页协议和状态枚举的定义，仅展示成员及接口的职责。
+
+```c
+#define CONFIG_PAGE_COUNT 8U
+#define CONFIG_PAGE_BYTES 256U
+#define CONFIG_DATA_BYTES 10U
+
+typedef struct ConfigManager {
+    const uint32_t startAddress; // 本实例独占配置区的唯一地址来源。
+    const uint8_t *const version; // 引用固件中的六字节版本常量。
+    uint32_t WriteBuffer[CONFIG_PAGE_BYTES / sizeof(uint32_t)]; // 本实例持有的完整写页缓冲。
+    ConfigFlashState flashState; // 本实例持有的中断和时钟恢复现场。
+    ConfigStatus status; // 最近一次操作的结果，由管理器维护。
+    void (*const enterFlash)(ConfigFlashState *state); // 平台负责保存现场、关中断和降频。
+    void (*const leaveFlash)(const ConfigFlashState *state); // 平台负责恢复原时钟和原中断状态。
+    ConfigStatus (*const erasePage)(uint32_t address); // 同步擦除一个物理页。
+    ConfigStatus (*const programPage)(uint32_t address, const uint32_t *words); // 同步写入完整一页。
+} ConfigManager;
+
+/* 检查配置区，按本项目已经确定的错误处理规则处理无效页。 */
+ConfigStatus ConfigManager_Check(ConfigManager *self);
+
+/* 每次从 Flash 读取，刷新函数内的 static Preferences 结果区，再返回其只读地址。
+ * 失败时将结果区全部字节清零；下一次读取会覆盖同一结果区。 */
+const Preferences *getUserConfig(ConfigManager *self);
+
+/* 仅在本次调用期间借用源配置，构造完整页并同步保存，不保留业务对象地址。 */
+ConfigStatus ConfigManager_Save_Block(ConfigManager *self, const Preferences *data);
+```
+
+业务调用关系如下：
+
+```text
+上电或需要刷新配置
+    业务调用 getUserConfig
+    管理器在受保护访问区间内扫描 Flash、校验并读入静态 RAM 结果区
+    管理器恢复访问现场，返回只读结果地址
+    业务检查无效标记和参数范围，自行采用配置或默认值，再更新自身状态和外设
+
+用户确认保存
+    业务调用 ConfigManager_Save_Block，传入这次需要保存的配置
+    管理器构造写页缓冲，选择目标页，擦除、写入并读回验证
+    保存成功后，业务主动重新读取并更新自身状态
+```
+
+本例应当保留的简单关系：
+
+1. 固定页数和配置大小使用编译期常量，并用编译期检查核对实际结构大小。
+2. 每次需要时扫描 8 页，临时计算最新序号和目标页；不额外维护一份长期缓存再与扫描结果同步。
+3. 管理器仅持有自己的写页缓冲、操作结果和平台现场；业务状态由业务层维护。
+4. 读取使用函数内静态 RAM 结果区，返回只读指针；业务需要长期保留某份配置时自行复制。
+5. Flash 的实际读取必须在允许访问的时钟和保护区间内完成，返回后的业务代码访问 RAM 结果。
+6. 全零已经被约定为非法配置，因此无需再同时维护 latestConfigValid 或包装一层 valid 返回结构。
+7. 只在硬件边界保留必要的平台函数指针，不为检查、选页和 CRC 等内部步骤再增加操作表。
+8. 已接受同步保存时，直接完成本次操作，不提前增加异步状态机、保存队列和业务通知机制。
+
+静态结果区由所有调用共享，下一次读取会覆盖旧内容，业务层必须遵守这个借用期限。
+它适用于本例的单实例、不可重入条件；实际出现多实例或重入需求时，再调整结果区的持有方式。
+全零无效也依赖业务取值约定，不能用于允许全零合法配置的业务。
+
+简化之后，标识、版本、CRC、地址范围、读写保护以及写入验证仍必须保留。
+空白页和校验失败页应当明确区分，校验失败页按项目约定擦除处理；新记录确认成功前应当保留最新有效记录。
+这些是当前存储需求的正确性边界。Keep It Simple 要减少的是无需求的状态和间接关系。
+
+
